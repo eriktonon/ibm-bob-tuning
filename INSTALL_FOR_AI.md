@@ -62,7 +62,7 @@ Ask the user (or infer from current workspace) which project workspace path(s) t
 
 ### Optional Flags (only pass if requested by the user)
 - `--all-modes` / `-AllModes`: puts all 23 modes into the Bob dropdown instead of the 7 curated executive modes.
-- `--model <id>` / `-Model <id>`: sets `session.model` in `~/.bob/settings/settings.json` (default keeps `""` which uses Bob's standard `premium-ide` alias while pinning all 23 subagents to `model: premium`).
+- `--model <id>` / `-Model <id>`: sets `session.model` in `~/.bob/settings/settings.json` (default omits `session.model` so Bob uses its stock `premium-ide` alias while pinning all 23 subagents to `model: premium`).
 - `--no-turbo` / `-NoTurbo`: skips writing Turbo Mode auto-approval rules.
 - `--skip-rust` / `-SkipRust`: skips Cargo compilation and forces the zero-deps Node engine immediately.
 
@@ -101,6 +101,7 @@ After Step 3 passes with exit code `0`, tell the user:
 1. Show the exact SHA-256 backup path created under `~/.bob/settings/backups/`.
 2. List the active MCP servers detected and registered on this computer.
 3. Instruct the user to run **`Ctrl+Shift+P` (or `Cmd+Shift+P`) → `Developer: Reload Window`** inside IBM Bob IDE and open a new chat (`+`) so all MCP clients initialize.
-4. Remind the user of the optional model-override test commands:
-   - Test direct model: `bob-tuner set-model claude-opus-4-6` (or `node scripts/bob-sync.mjs set-model claude-opus-4-6`)
-   - Revert immediately if the gateway rejects direct IDs: `bob-tuner set-model default`
+4. Remind the user of the model inspection and override commands:
+   - Inspect model architecture & entitled `/inference/v1/model/info` catalog: `bob-tuner models` (or `bob-tuner models --from-file model-info.json`)
+   - Pin an entitled gateway `model_name`: `bob-tuner set-model <model_name_from_model_info>`
+   - Revert immediately to stock `premium-ide`: `bob-tuner set-model default`

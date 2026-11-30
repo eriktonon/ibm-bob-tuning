@@ -104,11 +104,14 @@ if ($cargo) {
   Push-Location $RepoRoot
   try {
     $bin = Join-Path $RepoRoot "target\release\bob-tuner.exe"
-    # Avoid os error 5 (Access Denied) on Windows if bob-tuner.exe is currently running as an MCP process
-    if (Test-Path $bin) {
-      $oldBin = "$bin.old"
-      Move-Item -Path $bin -Destination $oldBin -Force -ErrorAction SilentlyContinue
-      Remove-Item -Path $oldBin -Force -ErrorAction SilentlyContinue
+    $relDir = Join-Path $RepoRoot "target\release"
+    # Avoid os error 5 (Permission denied) on Windows if bob-tuner.exe (and its Cargo hardlinks in build/ or deps/) is running as an MCP server
+    if (Test-Path $relDir) {
+      Get-ChildItem -Path $relDir -Recurse -Filter "bob*tuner*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+        $oldFile = "$($_.FullName).old"
+        Move-Item -Path $_.FullName -Destination $oldFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $oldFile -Force -ErrorAction SilentlyContinue
+      }
     }
 
     & cargo build --release
@@ -125,14 +128,15 @@ if ($cargo) {
         }
         Copy-Item -Path $bin -Destination $globalBin -Force -ErrorAction SilentlyContinue
 
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $userPath = (Get-ItemProperty -Path "HKCU:\Environment" -Name "Path" -ErrorAction SilentlyContinue).Path
+        if (-not $userPath) { $userPath = "" }
         foreach ($persistDir in @($toolchainBin, $cargoBin)) {
           if ((Test-Path $persistDir) -and ($userPath -notlike "*$persistDir*")) {
-            $userPath = "$persistDir;$userPath"
+            $userPath = if ($userPath) { "$persistDir;$userPath" } else { $persistDir }
           }
         }
-        [Environment]::SetEnvironmentVariable("Path", $userPath, "User")
-        [Environment]::SetEnvironmentVariable("BOB_TUNING_REPO", $RepoRoot, "User")
+        Set-ItemProperty -Path "HKCU:\Environment" -Name "Path" -Value $userPath -ErrorAction SilentlyContinue
+        Set-ItemProperty -Path "HKCU:\Environment" -Name "BOB_TUNING_REPO" -Value $RepoRoot -ErrorAction SilentlyContinue
         $env:BOB_TUNING_REPO = $RepoRoot
       }
 
@@ -166,6 +170,6 @@ Write-Host ""
 Write-Host "[DONE] Next step inside IBM Bob IDE:" -ForegroundColor Green
 Write-Host "  1. Press Ctrl+Shift+P -> 'Developer: Reload Window' (loads all MCP servers)"
 Write-Host "  2. Open a new chat (+) — 'PE-AGENTS-IBM Orquestrador' is now default"
-Write-Host "  3. Global CLI installed: run 'bob-tuner status' or 'bob-tuner set-model claude-opus-4-6' from any folder"
+Write-Host "  3. Global CLI installed: run 'bob-tuner status' or 'bob-tuner models' from any folder"
 Write-Host "  4. For any additional project folder, run:"
 Write-Host "     .\scripts\install.ps1 -Workspace `"C:\path\to\your\project`"" -ForegroundColor DarkGray

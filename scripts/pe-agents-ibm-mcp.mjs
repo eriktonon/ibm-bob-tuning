@@ -5,6 +5,7 @@
  * Protocol: JSON-RPC 2.0 over stdio (MCP 2024-11-05).
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -81,6 +82,12 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "list_models",
+    description:
+      "Returns the active IBM Bob v2.1.0 session.model state, native gateway model aliases/tiers, and instructions for inspecting /inference/v1/model/info.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
 ];
 
 function walkMarkdownFiles(dir, out = []) {
@@ -149,6 +156,31 @@ function executeTool(name, args = {}) {
         }
       }
       return hits.length ? hits.join("\n") : `No matches found for '${q}'.`;
+    }
+    case "list_models": {
+      const sp = path.join(os.homedir(), ".bob", "settings", "settings.json");
+      const obj = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf8")) : {};
+      const defaultMode = obj?.session?.defaultMode || "pe-orquestrador";
+      const rawModel = obj?.session?.model || "";
+      const activeLabel = rawModel ? rawModel : "(omitted -> stock default: premium-ide)";
+      return [
+        "IBM BOB v2.1.0 — MODEL ARCHITECTURE & GATEWAY CATALOG",
+        `  settings.json:       ${sp}`,
+        `  session.defaultMode: ${defaultMode}`,
+        `  session.model:       ${activeLabel}`,
+        "",
+        "  [Verified Built-in Gateway Aliases & Auxiliary Models]",
+        "  - premium-ide              Primary chat & PE-AGENTS-IBM subagent alias (fast/premium/ultra collapse to premium-ide in prod)",
+        "  - explorer                 Lightweight built-in explore subagent alias",
+        "  - openai/gpt-oss-20b       Auxiliary utility model (gatewayModels.js)",
+        "  - granite-8b-code-instruct Auxiliary code model (gatewayModels.js)",
+        "",
+        "  [How to List Entitled Direct model_name IDs (/inference/v1/model/info)]",
+        "  1. DevTools Network (Zero-Token): Help -> Toggle Developer Tools -> Network -> filter 'model/info' -> Developer: Reload Window",
+        "     Or save JSON and run: bob-tuner models --from-file model-info.json",
+        "  2. Live API (Explicit Token): BOB_BEARER_TOKEN=<token> bob-tuner models --live",
+        "  3. Pin/Revert: bob-tuner set-model <model_name_from_model_info> | bob-tuner set-model default",
+      ].join("\n");
     }
     default:
       throw new Error(`Unknown MCP tool: '${name}'`);
