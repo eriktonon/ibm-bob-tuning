@@ -49,7 +49,7 @@ enum Commands {
         /// Expose all agents in the Bob mode dropdown instead of the 7 curated executive modes
         #[arg(long, default_value_t = false)]
         all_modes: bool,
-        /// Optional `session.model` override (pass `default` or `""` to reset to `premium-ide`)
+        /// Optional `session.model` override (pass `default` or `""` to omit and use stock `premium-ide`)
         #[arg(long)]
         model: Option<String>,
         /// Skip writing Turbo Mode auto-approval rules into `settings.json`
@@ -61,13 +61,47 @@ enum Commands {
     },
     /// Set or reset `session.model` in `~/.bob/settings/settings.json` (with automatic backup)
     SetModel {
-        /// Target model ID (e.g. `claude-opus-4-6`, `claude-sonnet-4-6`, or `default` for `premium-ide`)
+        /// Target gateway `model_name` from `/inference/v1/model/info` (or `default` to omit and use stock `premium-ide`)
         model: String,
+    },
+    /// Inspect IBM Bob v2.1.0 model architecture, active `session.model`, or parse/query `/inference/v1/model/info`
+    Models {
+        /// Parse a saved JSON response from `GET /inference/v1/model/info` (e.g. exported from Bob DevTools Network tab)
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Query the live IBM Bob gateway (`/admin/v1/profile` + `/inference/v1/model/info`) using explicit user credentials
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        /// Explicit Bearer token or API key for `--live` (defaults to `BOB_BEARER_TOKEN` or `BOB_API_KEY` env var)
+        #[arg(long)]
+        token: Option<String>,
+        /// IBM Bob gateway base URL for `--live`
+        #[arg(long, default_value = "https://api.us-east.bob.ibm.com")]
+        base_url: String,
+        /// Optional `x-instance-id` header for `--live` (auto-resolved from `/admin/v1/profile` if omitted)
+        #[arg(long)]
+        instance_id: Option<String>,
+        /// Optional `x-team-id` header for `--live` (auto-resolved from `/admin/v1/profile` if omitted)
+        #[arg(long)]
+        team_id: Option<String>,
+        /// Emit output as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Validate repository policy, agents (Bob TFi parser parity), skills, and rules
     Validate,
     /// Run the standalone JSON-RPC 2.0 stdio MCP server (`pe-agents-ibm`)
     Mcp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct BobGatewayModelEntry {
+    model_name: String,
+    exposed: bool,
+    max_input_tokens: Option<u64>,
+    max_tokens: Option<u64>,
+    supports_vision: bool,
+    supports_prompt_caching: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,19 +168,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bak = backup_bob_settings(&home).map_err(std::io::Error::other)?;
             let settings_path = home.join(".bob").join("settings").join("settings.json");
             let mut root = read_json_object_or_empty(&settings_path).map_err(std::io::Error::other)?;
-            ensure_object_entry(&mut root, "session")
-                .insert("model".to_string(), Value::String(normalized.clone()));
-            write_json_atomic(&settings_path, &Value::Object(root)).map_err(std::io::Error::other)?;
-            let label = if normalized.is_empty() {
-                "\"\" (default: premium-ide)"
+            let session = ensure_object_entry(&mut root, "session");
+            if normalized.is_empty() {
+                session.remove("model");
             } else {
-                normalized.as_str()
-            };
-            println!(
-                "[OK] session.model updated to {} (backup: {})",
-                label,
-                bak.display()
-            );
+                session.insert("model".to_string(), Value::String(normalized.clone()));
+            }
+            write_json_atomic(&settings_path, &Value::Object(root)).map_err(std::io::Error::other)?;
+            if normalized.is_empty() {
+                println!(
+                    "[OK] session.model removed -> stock default (premium-ide) (backup: {})",
+                    bak.display()
+                );
+            } else {
+                println!(
+                    "[OK] session.model updated to '{}' (backup: {})",
+                    normalized,
+                    bak.display()
+                );
+                if !matches!(
+                    normalized.as_str(),
+                    "explorer" | "fast" | "premium" | "ultra"
+                ) {
+                    println!(
+                        "[WARN] The IBM Bob LiteLLM gateway only accepts model_name IDs entitled in GET /inference/v1/model/info for your account."
+                    );
+                    println!(
+                        "       If chat returns 'ProviderError: model \"{}\" not found or not accessible', revert immediately with: bob-tuner set-model default",
+                        normalized
+                    );
+                }
+            }
+        }
+        Commands::Models {
+            from_file,
+            live,
+            token,
+            base_url,
+            instance_id,
+            team_id,
+            json: as_json,
+        } => {
+            run_models_command(
+                &home,
+                from_file.as_deref(),
+                live,
+                token.as_deref(),
+                &base_url,
+                instance_id.as_deref(),
+                team_id.as_deref(),
+                as_json,
+            )
+            .map_err(std::io::Error::other)?;
         }
         Commands::Sync {
             workspace,
@@ -762,14 +835,22 @@ fn build_settings_json(
     );
     let effective_model = if let Some(m) = model_override {
         let norm = normalize_model_arg(m);
-        session.insert("model".to_string(), Value::String(norm.clone()));
+        if norm.is_empty() {
+            session.remove("model");
+        } else {
+            session.insert("model".to_string(), Value::String(norm.clone()));
+        }
         norm
     } else {
-        session
+        let existing_m = session
             .get("model")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
+            .map(normalize_model_arg)
+            .unwrap_or_default();
+        if existing_m.is_empty() {
+            session.remove("model");
+        }
+        existing_m
     };
     for (k, v) in &policy.session {
         session.insert(k.clone(), v.clone());
@@ -871,10 +952,10 @@ fn build_global_mcp_json(
     };
     let repo_bin = abs_repo.join("target").join("release").join(bin_name);
     let cargo_bin = home.join(".cargo").join("bin").join(bin_name);
-    let exe = if repo_bin.is_file() {
-        canonicalize_clean(&repo_bin)
-    } else if cargo_bin.is_file() {
+    let exe = if cargo_bin.is_file() {
         canonicalize_clean(&cargo_bin)
+    } else if repo_bin.is_file() {
+        canonicalize_clean(&repo_bin)
     } else {
         std::env::current_exe()
             .map(|p| canonicalize_clean(&p))
@@ -892,7 +973,8 @@ fn build_global_mcp_json(
                 "list_skills",
                 "get_skill",
                 "get_tuning_policy",
-                "search_knowledge"
+                "search_knowledge",
+                "list_models"
             ]
         }),
     );
@@ -1189,7 +1271,7 @@ fn sync_bob(
     println!(
         "  session.model:     {}",
         if active_model.is_empty() {
-            "\"\" (default alias: premium-ide; all subagents pinned to model: premium)"
+            "(omitted -> stock default: premium-ide; all subagents pinned to model: premium)"
         } else {
             active_model.as_str()
         }
@@ -1261,7 +1343,11 @@ fn print_status(home: &Path, workspaces: &[PathBuf]) -> Result<(), String> {
         println!("    defaultMode:     {}", default_mode);
         println!(
             "    session.model:   {}",
-            if model.is_empty() { "\"\" (premium-ide)" } else { model }
+            if model.is_empty() {
+                "(omitted -> premium-ide)"
+            } else {
+                model
+            }
         );
         println!(
             "    autoApproval:    {} (allow={}, deny={})",
@@ -1385,6 +1471,370 @@ fn validate_repo(repo_root: &Path, policy: &TurboPolicy) -> Result<(), String> {
 }
 
 // ============================================================================
+// IBM Bob v2.1.0 Model Inspection & `/inference/v1/model/info` Parser
+// ============================================================================
+
+fn parse_model_info_payload(raw_json: &str) -> Result<Vec<BobGatewayModelEntry>, String> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Failed parsing model/info JSON: {}", e))?;
+    let arr = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| val.as_array())
+        .ok_or_else(|| {
+            "JSON payload does not contain a 'data' array or root array of models".to_string()
+        })?;
+
+    let mut out = Vec::new();
+    for item in arr {
+        let model_name = item
+            .get("model_name")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if model_name.is_empty() {
+            continue;
+        }
+        let info = item.get("model_info");
+        let exposed = info
+            .and_then(|i| i.get("exposed"))
+            .or_else(|| item.get("exposed"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let max_input_tokens = info
+            .and_then(|i| i.get("max_input_tokens"))
+            .or_else(|| item.get("max_input_tokens"))
+            .and_then(|v| v.as_u64());
+        let max_tokens = info
+            .and_then(|i| i.get("max_tokens").or_else(|| i.get("max_output_tokens")))
+            .or_else(|| item.get("max_tokens"))
+            .and_then(|v| v.as_u64());
+        let supports_vision = info
+            .and_then(|i| i.get("supports_vision"))
+            .or_else(|| item.get("supports_vision"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let supports_prompt_caching = info
+            .and_then(|i| i.get("supports_prompt_caching"))
+            .or_else(|| item.get("supports_prompt_caching"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        out.push(BobGatewayModelEntry {
+            model_name,
+            exposed,
+            max_input_tokens,
+            max_tokens,
+            supports_vision,
+            supports_prompt_caching,
+        });
+    }
+    Ok(out)
+}
+
+fn format_gateway_models_table(entries: &[BobGatewayModelEntry]) -> String {
+    let mut lines = Vec::new();
+    lines.push("================================================================================".to_string());
+    lines.push(format!(
+        "IBM BOB GATEWAY MODELS (/inference/v1/model/info) — {} model(s)",
+        entries.len()
+    ));
+    lines.push("================================================================================".to_string());
+    lines.push(format!(
+        "{:<36} {:<8} {:<12} {:<10} {:<7} {:<7}",
+        "MODEL_NAME", "EXPOSED", "MAX_INPUT", "MAX_OUT", "VISION", "CACHE"
+    ));
+    lines.push("-".repeat(80));
+    for e in entries {
+        let max_in = e
+            .max_input_tokens
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let max_out = e
+            .max_tokens
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "{:<36} {:<8} {:<12} {:<10} {:<7} {:<7}",
+            e.model_name,
+            if e.exposed { "yes" } else { "no" },
+            max_in,
+            max_out,
+            if e.supports_vision { "yes" } else { "no" },
+            if e.supports_prompt_caching { "yes" } else { "no" }
+        ));
+    }
+    lines.push("================================================================================".to_string());
+    lines.push("To pin an entitled model_name: bob-tuner set-model <MODEL_NAME>".to_string());
+    lines.push("To revert to stock default:    bob-tuner set-model default".to_string());
+    lines.join("\n")
+}
+
+fn build_models_report(home: &Path, as_json: bool) -> Result<String, String> {
+    let settings_path = home.join(".bob").join("settings").join("settings.json");
+    let obj = read_json_object_or_empty(&settings_path)?;
+    let default_mode = obj
+        .get("session")
+        .and_then(|s| s.get("defaultMode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("pe-orquestrador");
+    let raw_model = obj
+        .get("session")
+        .and_then(|s| s.get("model"))
+        .and_then(|v| v.as_str());
+    let active_model_label = match raw_model {
+        None | Some("") => "(omitted -> stock default: premium-ide)".to_string(),
+        Some(m) => m.to_string(),
+    };
+    let env_provider = std::env::var("PROVIDER").ok().filter(|s| !s.trim().is_empty());
+    let env_model = std::env::var("MODEL").ok().filter(|s| !s.trim().is_empty());
+
+    if as_json {
+        let val = json!({
+            "settingsPath": settings_path.display().to_string(),
+            "defaultMode": default_mode,
+            "sessionModel": raw_model,
+            "effectiveModelAlias": raw_model.filter(|s| !s.is_empty()).unwrap_or("premium-ide"),
+            "envByok": {
+                "PROVIDER": env_provider,
+                "MODEL": env_model
+            },
+            "uiPickerHiddenReason": "In IBM Bob v2.1.0 production builds, getVisibleTiers(false) returns only 1 visible tier (Premium), and ModelPicker returns null when tiers.length <= 1.",
+            "nativeGatewayAliases": [
+                {
+                    "id": "premium-ide",
+                    "role": "Default production chat & specialist subagent alias (fast/premium/ultra all collapse to premium-ide in prod)"
+                },
+                {
+                    "id": "explorer",
+                    "role": "Built-in lightweight exploration subagent alias (used by stock explore subagent)"
+                }
+            ],
+            "auxiliaryGatewayModels": [
+                {
+                    "id": "openai/gpt-oss-20b",
+                    "role": "Default auxiliary utility model (gatewayModels.js)"
+                },
+                {
+                    "id": "granite-8b-code-instruct",
+                    "role": "Default code completion / auxiliary model (gatewayModels.js)"
+                }
+            ],
+            "discoveryMethods": {
+                "devToolsNetwork": "Inside IBM Bob IDE: Help -> Toggle Developer Tools -> Network -> filter 'model/info' -> Ctrl+Shift+P -> Developer: Reload Window. Save response JSON and run: bob-tuner models --from-file model-info.json",
+                "liveApi": "BOB_BEARER_TOKEN=<token> bob-tuner models --live"
+            }
+        });
+        return serde_json::to_string_pretty(&val)
+            .map_err(|e| format!("Failed serializing models JSON: {}", e));
+    }
+
+    let mut lines = Vec::new();
+    lines.push("================================================================================".to_string());
+    lines.push("IBM BOB v2.1.0 — MODEL ARCHITECTURE & GATEWAY CATALOG".to_string());
+    lines.push("================================================================================".to_string());
+    lines.push(format!("  settings.json:       {}", settings_path.display()));
+    lines.push(format!("  session.defaultMode: {}", default_mode));
+    lines.push(format!("  session.model:       {}", active_model_label));
+    if env_provider.is_some() || env_model.is_some() {
+        lines.push(format!(
+            "  BYOK Environment:    PROVIDER={} MODEL={}",
+            env_provider.as_deref().unwrap_or("(unset)"),
+            env_model.as_deref().unwrap_or("(unset)")
+        ));
+    }
+    lines.push("".to_string());
+    lines.push("  [Why the Model Dropdown is Hidden in IBM Bob v2.1.0 UI]".to_string());
+    lines.push("  - In production builds, MODEL_TIERS collapses fast/premium/ultra -> 'premium-ide'.".to_string());
+    lines.push("  - getVisibleTiers(false) returns only 1 tier ('Premium'), and ModelPicker renders".to_string());
+    lines.push("    null whenever visibleTiers.length <= 1 (setDevMode is never called in prod).".to_string());
+    lines.push("".to_string());
+    lines.push("  [Verified Built-in Gateway Aliases & Auxiliary Models]".to_string());
+    lines.push("  - premium-ide              Primary chat & PE-AGENTS-IBM subagent alias (model: premium)".to_string());
+    lines.push("  - explorer                 Lightweight built-in explore subagent alias".to_string());
+    lines.push("  - openai/gpt-oss-20b       Auxiliary utility model (gatewayModels.js)".to_string());
+    lines.push("  - granite-8b-code-instruct Auxiliary code model (gatewayModels.js)".to_string());
+    lines.push("".to_string());
+    lines.push("  [How to List All Direct model_name IDs Entitled for Your Account]".to_string());
+    lines.push("  1. Zero-Token via IBM Bob DevTools (Recommended):".to_string());
+    lines.push("     - Open IBM Bob -> Help -> Toggle Developer Tools -> Network tab".to_string());
+    lines.push("     - Filter by 'model/info' and run Ctrl+Shift+P -> 'Developer: Reload Window'".to_string());
+    lines.push("     - Inspect data[].model_name or save JSON and run:".to_string());
+    lines.push("       bob-tuner models --from-file model-info.json".to_string());
+    lines.push("  2. Live Gateway Query (Explicit User Credential Only):".to_string());
+    lines.push("     - BOB_BEARER_TOKEN=\"<token>\" bob-tuner models --live".to_string());
+    lines.push("".to_string());
+    lines.push("  [How to Switch or Revert session.model Safely]".to_string());
+    lines.push("  - Pin an entitled model: bob-tuner set-model <model_name_from_model_info>".to_string());
+    lines.push("  - Revert to stock alias: bob-tuner set-model default".to_string());
+    lines.push("================================================================================".to_string());
+    Ok(lines.join("\n"))
+}
+
+fn curl_get_json(url: &str, bearer: &str, extra_headers: &[(&str, &str)]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS")
+        .arg("--max-time")
+        .arg("15")
+        .arg("-H")
+        .arg("Accept: application/json")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", bearer));
+    for (k, v) in extra_headers {
+        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    }
+    cmd.arg(url);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed executing curl for '{}': {}", url, e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("curl exited with {}: {}", out.status, stderr.trim()));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("Invalid UTF-8 from '{}': {}", url, e))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_models_command(
+    home: &Path,
+    from_file: Option<&Path>,
+    live: bool,
+    token: Option<&str>,
+    base_url: &str,
+    instance_id: Option<&str>,
+    team_id: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    if let Some(file_path) = from_file {
+        let raw = fs::read_to_string(file_path)
+            .map_err(|e| format!("Failed reading '{}': {}", file_path.display(), e))?;
+        let entries = parse_model_info_payload(&raw)?;
+        if as_json {
+            let s = serde_json::to_string_pretty(&entries)
+                .map_err(|e| format!("Failed serializing JSON: {}", e))?;
+            println!("{}", s);
+        } else {
+            println!("{}", format_gateway_models_table(&entries));
+        }
+        return Ok(());
+    }
+
+    if live {
+        let resolved_token = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("BOB_BEARER_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                std::env::var("BOB_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let Some(bearer) = resolved_token else {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": "missing_explicit_credential",
+                        "message": "Pass --token <TOKEN> or set BOB_BEARER_TOKEN / BOB_API_KEY, or use --from-file <model-info.json> exported from IBM Bob DevTools Network tab."
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("[INFO] --live requires an explicit credential (--token, BOB_BEARER_TOKEN, or BOB_API_KEY).");
+                println!("       By design, bob-tuner never scrapes internal IDE tokens from Bob's memory or storage.");
+                println!("       Option A (Zero-Token): Save 'model/info' JSON from IBM Bob DevTools (Network tab) and run:");
+                println!("                              bob-tuner models --from-file model-info.json");
+                println!("       Option B (Live API):   BOB_BEARER_TOKEN=\"<token>\" bob-tuner models --live");
+            }
+            return Ok(());
+        };
+
+        let clean_base = base_url.trim_end_matches('/');
+        let mut region_url = clean_base.to_string();
+        let mut inst_id = instance_id.map(|s| s.to_string());
+        let mut tm_id = team_id.map(|s| s.to_string());
+
+        if inst_id.is_none() || tm_id.is_none() {
+            let profile_url = format!("{}/admin/v1/profile", clean_base);
+            if let Ok(profile_raw) = curl_get_json(&profile_url, &bearer, &[]) {
+                if let Ok(p_val) = serde_json::from_str::<Value>(&profile_raw) {
+                    if let Some(r) = p_val
+                        .get("regionUrl")
+                        .or_else(|| p_val.get("region_url"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        region_url = r.trim_end_matches('/').to_string();
+                    }
+                    if inst_id.is_none() {
+                        inst_id = p_val
+                            .get("instanceId")
+                            .or_else(|| p_val.get("instance_id"))
+                            .or_else(|| p_val.get("instance").and_then(|i| i.get("id")))
+                            .or_else(|| {
+                                p_val
+                                    .get("instances")
+                                    .and_then(|a| a.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|i| i.get("id"))
+                            })
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                    }
+                    if tm_id.is_none() {
+                        tm_id = p_val
+                            .get("teamId")
+                            .or_else(|| p_val.get("team_id"))
+                            .or_else(|| p_val.get("team").and_then(|t| t.get("id")))
+                            .or_else(|| {
+                                p_val
+                                    .get("teams")
+                                    .and_then(|a| a.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|t| t.get("id"))
+                            })
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut headers = Vec::new();
+        if let Some(ref i) = inst_id {
+            headers.push(("x-instance-id", i.as_str()));
+        }
+        if let Some(ref t) = tm_id {
+            headers.push(("x-team-id", t.as_str()));
+        }
+        let info_url = format!("{}/inference/v1/model/info", region_url);
+        let raw_info = curl_get_json(&info_url, &bearer, &headers)?;
+        let entries = parse_model_info_payload(&raw_info)?;
+        if as_json {
+            let s = serde_json::to_string_pretty(&entries)
+                .map_err(|e| format!("Failed serializing JSON: {}", e))?;
+            println!("{}", s);
+        } else {
+            println!("{}", format_gateway_models_table(&entries));
+        }
+        return Ok(());
+    }
+
+    let report = build_models_report(home, as_json)?;
+    println!("{}", report);
+    Ok(())
+}
+
+// ============================================================================
 // Standalone Native Rust MCP Stdio Server (`bob-tuner mcp`) — JSON-RPC 2.0
 // ============================================================================
 
@@ -1452,6 +1902,11 @@ fn mcp_tools_catalog() -> Value {
                     "required": ["query"],
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "list_models",
+                "description": "Returns the active IBM Bob v2.1.0 session.model state, native gateway model aliases/tiers, and instructions for inspecting /inference/v1/model/info.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             }
         ]
     })
@@ -1580,6 +2035,10 @@ fn execute_mcp_tool(repo_root: &Path, tool_name: &str, args: &Value) -> Result<S
             } else {
                 Ok(hits.join("\n"))
             }
+        }
+        "list_models" => {
+            let home = resolve_home_dir()?;
+            build_models_report(&home, false)
         }
         other => Err(format!("Unknown MCP tool: '{}'", other)),
     }
@@ -1795,5 +2254,72 @@ mod tests {
         let out = sanitize_ascii("“Bob” — validação… → produção");
         assert!(out.is_ascii());
         assert_eq!(out, "\"Bob\" - validacao... -> producao");
+    }
+
+    #[test]
+    fn test_build_settings_json_omits_model_on_default() {
+        let policy: TurboPolicy =
+            serde_json::from_str(EMBEDDED_POLICY_JSON).expect("valid embedded policy");
+        let mut existing = Map::new();
+        let mut sess = Map::new();
+        sess.insert("model".to_string(), Value::String("".to_string()));
+        existing.insert("session".to_string(), Value::Object(sess));
+
+        let (built, effective) = build_settings_json(&existing, &policy, None, true);
+        assert_eq!(effective, "");
+        assert!(built["session"].get("model").is_none());
+
+        let (built_custom, eff_custom) =
+            build_settings_json(&existing, &policy, Some("openai/gpt-oss-20b"), true);
+        assert_eq!(eff_custom, "openai/gpt-oss-20b");
+        assert_eq!(built_custom["session"]["model"], "openai/gpt-oss-20b");
+
+        let (built_reset, eff_reset) =
+            build_settings_json(&existing, &policy, Some("default"), true);
+        assert_eq!(eff_reset, "");
+        assert!(built_reset["session"].get("model").is_none());
+    }
+
+    #[test]
+    fn test_parse_model_info_payload_and_table() {
+        let sample = r#"{
+            "data": [
+                {
+                    "model_name": "premium-ide",
+                    "model_info": {
+                        "exposed": true,
+                        "max_input_tokens": 200000,
+                        "max_tokens": 32000,
+                        "supports_vision": true,
+                        "supports_prompt_caching": true
+                    }
+                },
+                {
+                    "model_name": "explorer",
+                    "model_info": {
+                        "exposed": false,
+                        "max_input_tokens": 128000,
+                        "max_output_tokens": 16384,
+                        "supports_vision": false,
+                        "supports_prompt_caching": false
+                    }
+                }
+            ]
+        }"#;
+        let entries = parse_model_info_payload(sample).expect("parse sample model/info");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model_name, "premium-ide");
+        assert!(entries[0].exposed);
+        assert_eq!(entries[0].max_input_tokens, Some(200000));
+        assert_eq!(entries[0].max_tokens, Some(32000));
+        assert!(entries[0].supports_vision);
+        assert!(entries[0].supports_prompt_caching);
+        assert_eq!(entries[1].model_name, "explorer");
+        assert!(!entries[1].exposed);
+        assert_eq!(entries[1].max_tokens, Some(16384));
+
+        let table = format_gateway_models_table(&entries);
+        assert!(table.contains("premium-ide"));
+        assert!(table.contains("explorer"));
     }
 }

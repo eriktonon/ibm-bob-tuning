@@ -12,7 +12,7 @@ Zero clutter from other IDEs. Zero hardcoded user paths. Works on **Windows, mac
 |---|---|---|
 | **Constant Approval Popups** | Default `allowed_permissions` is `["read"]` only; `allowedExecutors` only allows 15 read-only commands and matches exact word prefixes (`Bvs`/`Uvs`). | **Safe Turbo Mode:** Enables all 9 permission groups (`read`, `edit`, `execute`, `mcp`, `skill`, `todo`, `subtask`, `subagent`, `mode`), **156** 1-word dev prefixes (`npm`, `node`, `cargo`, `git`, `python`, `go`, `dotnet`, `docker`, `kubectl`, `mkdir`, etc.) + **40** longer-prefix destructive deny rules (`rm -rf`, `git push --force`, `git reset --hard`, `npm publish`, `cargo publish`, `terraform destroy`, `kubectl delete`, `DROP TABLE`, etc.), keeping `isCommandSecurityEnabled: true`. |
 | **Cluttered Mode Picker & Broken Subagents** | Dumping dozens of modes into the narrow `w-48` dropdown ruins UX; Bob's `parseAgentFile` (`TFi`) does not strip quotes from `name:`, ignores `tools:`, requires YAML block-list `groups:`, and only reads `<workspace>/.bob/agents/*.md`. | **2-Layer Architecture:** **7 curated executive modes** in `~/.bob/settings/custom_modes.yaml` (or all 23 via `--all-modes`) + **23 PE-AGENTS-IBM specialists** compiled into `<workspace>/.bob/agents/*.md` matching Bob's exact `TFi` parser (`model: premium`, `maxTurns: 50`, `allowForkContext: true`, `## Output Constraints`). |
-| **Weak Subagent / Model Tier Fallback** | Built-in `explore` subagent forces `model: explorer`, and production `MODEL_TIERS` collapses `fast/premium/ultra` to `premium-ide` while hiding the UI picker; however `HarnessSession` honors `session.model` in `~/.bob/settings/settings.json`. | Pins **100% of custom subagents to `model: premium`**, instructs the orchestrator to avoid `explore` for complex reasoning, and exposes `set-model <id\|default>` to test/revert direct gateway model overrides safely with automatic SHA-256 backup. |
+| **Weak Subagent / Model Tier Fallback** | Built-in `explore` subagent forces `model: explorer`, and production `MODEL_TIERS` collapses `fast/premium/ultra` to `premium-ide` while hiding the UI picker (`getVisibleTiers(false)` returns 1 tier -> `ModelPicker` renders `null`); however `HarnessSession` honors `session.model` in `~/.bob/settings/settings.json` for entitled gateway `model_name`s. | Pins **100% of custom subagents to `model: premium`**, omits `session.model` by default so stock `premium-ide` is used cleanly, exposes `bob-tuner models` (`--from-file` / `--live`) to inspect entitled `GET /inference/v1/model/info` catalog entries, and provides `set-model <model_name\|default>` with automatic SHA-256 backup. |
 | **Missing Global MCPs & Auto-Approve** | Global MCPs live in `~/.bob/settings/mcp.json` (not `.vscode/mcp.json`), Bob does **not** expand `${VAR}`, and MCP auto-approval requires per-tool `alwaysAllow`. | Generates `~/.bob/settings/mcp.json` with verified absolute host paths, zero `${VAR}`, and read-only `alwaysAllow` lists: standalone `pe-agents-ibm` MCP (Rust native or zero-deps Node fallback) + auto-detected `rea`, `chrome-devtools`, and `gopls` (while automatically pruning deprecated/404 `@modelcontextprotocol/server-fetch` entries). |
 | **Missing Global Rules & Skills** | `~/.bob/rules/` and `~/.bob/skills/` start empty. | Installs `rules/00-pe-agents-global.md` and syncs **47** curated software engineering, SRE, security, IBM Carbon v11, and reverse-engineering skills to `~/.bob/skills/`. |
 
@@ -63,9 +63,14 @@ bob-tuner sync --workspace "/path/to/project"
 # Optional: expose all 23 modes in the dropdown instead of the 7 curated executive modes
 bob-tuner sync --all-modes --workspace "/path/to/project"
 
-# Optional: test a direct model override in session.model (works from any folder, reversible in 1 command)
-bob-tuner set-model claude-opus-4-6
-bob-tuner set-model default   # reverts cleanly to "" (premium-ide)
+# Inspect IBM Bob v2.1.0 model architecture, active session.model & gateway catalog
+bob-tuner models
+bob-tuner models --from-file model-info.json
+BOB_BEARER_TOKEN="<token>" bob-tuner models --live
+
+# Optional: pin an entitled model_name from /inference/v1/model/info (reversible in 1 command)
+bob-tuner set-model <model_name_from_model_info>
+bob-tuner set-model default   # removes session.model -> stock default (premium-ide)
 
 # Create manual SHA-256 backup
 bob-tuner backup

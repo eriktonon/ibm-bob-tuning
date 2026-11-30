@@ -280,10 +280,10 @@ function buildMcpJson(existingMcp) {
   const binName = isWin ? "bob-tuner.exe" : "bob-tuner";
   const repoRustBin = path.join(REPO_ROOT, "target", "release", binName);
   const cargoRustBin = path.join(HOME, ".cargo", "bin", binName);
-  const rustBin = fs.existsSync(repoRustBin)
-    ? repoRustBin
-    : fs.existsSync(cargoRustBin)
-      ? cargoRustBin
+  const rustBin = fs.existsSync(cargoRustBin)
+    ? cargoRustBin
+    : fs.existsSync(repoRustBin)
+      ? repoRustBin
       : null;
 
   if (rustBin) {
@@ -291,14 +291,14 @@ function buildMcpJson(existingMcp) {
       command: rustBin,
       args: ["mcp", "--repo", REPO_ROOT],
       timeout: 60000,
-      alwaysAllow: ["list_agents", "get_agent", "list_skills", "get_skill", "get_tuning_policy", "search_knowledge"],
+      alwaysAllow: ["list_agents", "get_agent", "list_skills", "get_skill", "get_tuning_policy", "search_knowledge", "list_models"],
     };
   } else {
     servers["pe-agents-ibm"] = {
       command: process.execPath,
       args: [path.join(REPO_ROOT, "scripts", "pe-agents-ibm-mcp.mjs"), "--repo", REPO_ROOT],
       timeout: 60000,
-      alwaysAllow: ["list_agents", "get_agent", "list_skills", "get_skill", "get_tuning_policy", "search_knowledge"],
+      alwaysAllow: ["list_agents", "get_agent", "list_skills", "get_skill", "get_tuning_policy", "search_knowledge", "list_models"],
     };
   }
 
@@ -391,9 +391,14 @@ function syncCommand(opts) {
   existing.session = { ...(existing.session || {}), ...policy.session, defaultMode: policy.default_mode };
   if (opts.model !== undefined) {
     const m = opts.model.trim();
-    existing.session.model = !m || m.toLowerCase() === "default" || m.toLowerCase() === "premium-ide" ? "" : m;
-  } else if (typeof existing.session.model !== "string") {
-    existing.session.model = "";
+    const norm = !m || m.toLowerCase() === "default" || m.toLowerCase() === "premium-ide" ? "" : m;
+    if (!norm) delete existing.session.model;
+    else existing.session.model = norm;
+  } else {
+    const cur = typeof existing.session.model === "string" ? existing.session.model.trim() : "";
+    if (!cur || cur.toLowerCase() === "default" || cur.toLowerCase() === "premium-ide") {
+      delete existing.session.model;
+    }
   }
   existing.chat = { ...(existing.chat || {}), ...policy.chat };
   if (!opts.noTurbo) {
@@ -467,7 +472,7 @@ function syncCommand(opts) {
   console.log("================================================================================");
   if (bakDir) console.log(`  Backup SHA-256:    ${bakDir}`);
   console.log(`  Turbo Mode:        ${opts.noTurbo ? "DISABLED" : "ENABLED"} (${policy.approved_commands.length} allow / ${policy.denied_commands.length} deny)`);
-  console.log(`  session.model:     ${existing.session.model || '"" (default: premium-ide; subagents: model: premium)'}`);
+  console.log(`  session.model:     ${existing.session.model || "(omitted -> stock default: premium-ide; subagents: model: premium)"}`);
   console.log(`  Modes in Picker:   ${modesCount} -> ${modesPath}`);
   console.log(`  Global Rules:      ${ruleDst}`);
   console.log(`  Global Skills:     ${skillsSynced} synced to ~/.bob/skills/`);
@@ -585,20 +590,209 @@ Commands:
   status      Print diagnostic audit of IBM Bob configuration, modes, MCPs, skills, rules, and workspace agents
   backup      Create a SHA-256 verified backup of ~/.bob/settings/
   sync        Apply full IBM Bob tuning (safe Turbo Mode, curated modes, native agents, skills, rules, and MCPs)
-  set-model   Set or reset session.model in ~/.bob/settings/settings.json (e.g. claude-opus-4-6 or default)
+  models      Inspect IBM Bob v2.1.0 model architecture, active session.model, or parse/query /inference/v1/model/info
+  set-model   Set or reset session.model in ~/.bob/settings/settings.json (e.g. <model_name> or default)
   validate    Validate repository policy, agents (Bob TFi parser parity), skills, and Node MCP E2E
   dlp-audit   Run DLP leak gate across repository assets
   mcp         Run the standalone JSON-RPC 2.0 stdio MCP server (pe-agents-ibm)
 
 Options:
-  --repo <PATH>       Path to the ibm-bob-tuning repository root (auto-detected if omitted)
-  --workspace <PATH>  Target workspace directory (repeatable; used by sync/status)
-  --all-modes         Expose all agents in custom_modes.yaml instead of the 7 curated modes
-  --model <ID>        Optional session.model override during sync
-  --no-turbo          Skip writing Turbo Mode auto-approval rules into settings.json
-  --dry-run           Simulate sync changes without writing files
-  -h, --help          Print help
-  -V, --version       Print version`);
+  --repo <PATH>           Path to the ibm-bob-tuning repository root (auto-detected if omitted)
+  --workspace <PATH>      Target workspace directory (repeatable; used by sync/status)
+  --all-modes             Expose all agents in custom_modes.yaml instead of the 7 curated modes
+  --model <ID>            Optional session.model override during sync
+  --no-turbo              Skip writing Turbo Mode auto-approval rules into settings.json
+  --dry-run               Simulate sync changes without writing files
+  --from-file <PATH>      Parse saved JSON from GET /inference/v1/model/info (used by models)
+  --live                  Query live IBM Bob gateway with explicit credentials (used by models)
+  --token <TOKEN>         Explicit Bearer token or API key for models --live
+  --base-url <URL>        IBM Bob gateway base URL for models --live
+  --instance-id <ID>      Optional x-instance-id header override for models --live
+  --team-id <ID>          Optional x-team-id header override for models --live
+  --json                  Output models report as JSON (used by models)
+  -h, --help              Print help
+  -V, --version           Print version`);
+}
+
+function parseModelInfoPayload(rawJson) {
+  const val = JSON.parse(rawJson);
+  const arr = Array.isArray(val?.data) ? val.data : Array.isArray(val) ? val : null;
+  if (!arr) throw new Error("JSON payload does not contain a 'data' array or root array of models");
+  const out = [];
+  for (const item of arr) {
+    const modelName = String(item?.model_name || item?.id || "").trim();
+    if (!modelName) continue;
+    const info = item?.model_info || {};
+    out.push({
+      model_name: modelName,
+      exposed: typeof info.exposed === "boolean" ? info.exposed : typeof item?.exposed === "boolean" ? item.exposed : true,
+      max_input_tokens: Number(info.max_input_tokens || item?.max_input_tokens) || null,
+      max_tokens: Number(info.max_tokens || info.max_output_tokens || item?.max_tokens) || null,
+      supports_vision: Boolean(info.supports_vision ?? item?.supports_vision ?? false),
+      supports_prompt_caching: Boolean(info.supports_prompt_caching ?? item?.supports_prompt_caching ?? false),
+    });
+  }
+  return out;
+}
+
+function formatGatewayModelsTable(entries) {
+  const lines = [
+    "================================================================================",
+    `IBM BOB GATEWAY MODELS (/inference/v1/model/info) — ${entries.length} model(s)`,
+    "================================================================================",
+    `${"MODEL_NAME".padEnd(36)} ${"EXPOSED".padEnd(8)} ${"MAX_INPUT".padEnd(12)} ${"MAX_OUT".padEnd(10)} ${"VISION".padEnd(7)} ${"CACHE".padEnd(7)}`,
+    "-".repeat(80),
+  ];
+  for (const e of entries) {
+    lines.push(
+      `${e.model_name.padEnd(36)} ${(e.exposed ? "yes" : "no").padEnd(8)} ${String(e.max_input_tokens ?? "-").padEnd(12)} ${String(e.max_tokens ?? "-").padEnd(10)} ${(e.supports_vision ? "yes" : "no").padEnd(7)} ${(e.supports_prompt_caching ? "yes" : "no").padEnd(7)}`
+    );
+  }
+  lines.push("================================================================================");
+  lines.push("To pin an entitled model_name: bob-tuner set-model <MODEL_NAME>");
+  lines.push("To revert to stock default:    bob-tuner set-model default");
+  return lines.join("\n");
+}
+
+async function modelsCommand(opts) {
+  if (opts.fromFile) {
+    const entries = parseModelInfoPayload(fs.readFileSync(opts.fromFile, "utf8"));
+    console.log(opts.json ? JSON.stringify(entries, null, 2) : formatGatewayModelsTable(entries));
+    return;
+  }
+
+  if (opts.live) {
+    const bearer = (opts.token || process.env.BOB_BEARER_TOKEN || process.env.BOB_API_KEY || "").trim();
+    if (!bearer) {
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              error: "missing_explicit_credential",
+              message:
+                "Pass --token <TOKEN> or set BOB_BEARER_TOKEN / BOB_API_KEY, or use --from-file <model-info.json> exported from IBM Bob DevTools Network tab.",
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        console.log("[INFO] --live requires an explicit credential (--token, BOB_BEARER_TOKEN, or BOB_API_KEY).");
+        console.log("       By design, bob-tuner never scrapes internal IDE tokens from Bob's memory or storage.");
+        console.log("       Option A (Zero-Token): Save 'model/info' JSON from IBM Bob DevTools (Network tab) and run:");
+        console.log("                              bob-tuner models --from-file model-info.json");
+        console.log("       Option B (Live API):   BOB_BEARER_TOKEN=\"<token>\" bob-tuner models --live");
+      }
+      return;
+    }
+
+    const baseUrl = (opts.baseUrl || "https://api.us-east.bob.ibm.com").replace(/\/+$/, "");
+    let regionUrl = baseUrl;
+    let instanceId = opts.instanceId;
+    let teamId = opts.teamId;
+
+    if (!instanceId || !teamId) {
+      try {
+        const profResp = await fetch(`${baseUrl}/admin/v1/profile`, {
+          headers: { Accept: "application/json", Authorization: `Bearer ${bearer}` },
+        });
+        if (profResp.ok) {
+          const p = await profResp.json();
+          if (p.regionUrl || p.region_url) regionUrl = String(p.regionUrl || p.region_url).replace(/\/+$/, "");
+          if (!instanceId) instanceId = p.instanceId || p.instance_id || p.instance?.id || p.instances?.[0]?.id;
+          if (!teamId) teamId = p.teamId || p.team_id || p.team?.id || p.teams?.[0]?.id;
+        }
+      } catch {
+        // Fallback to baseUrl
+      }
+    }
+
+    const headers = { Accept: "application/json", Authorization: `Bearer ${bearer}` };
+    if (instanceId) headers["x-instance-id"] = String(instanceId);
+    if (teamId) headers["x-team-id"] = String(teamId);
+
+    const resp = await fetch(`${regionUrl}/inference/v1/model/info`, { headers });
+    if (!resp.ok) {
+      throw new Error(`GET ${regionUrl}/inference/v1/model/info failed with HTTP ${resp.status}`);
+    }
+    const raw = await resp.text();
+    const entries = parseModelInfoPayload(raw);
+    console.log(opts.json ? JSON.stringify(entries, null, 2) : formatGatewayModelsTable(entries));
+    return;
+  }
+
+  const sp = path.join(HOME, ".bob", "settings", "settings.json");
+  const obj = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf8")) : {};
+  const defaultMode = obj?.session?.defaultMode || "pe-orquestrador";
+  const rawModel = obj?.session?.model ?? null;
+  const activeModelLabel = !rawModel ? "(omitted -> stock default: premium-ide)" : rawModel;
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          settingsPath: sp,
+          defaultMode,
+          sessionModel: rawModel,
+          effectiveModelAlias: rawModel || "premium-ide",
+          envByok: { PROVIDER: process.env.PROVIDER || null, MODEL: process.env.MODEL || null },
+          uiPickerHiddenReason:
+            "In IBM Bob v2.1.0 production builds, getVisibleTiers(false) returns only 1 visible tier (Premium), and ModelPicker returns null when tiers.length <= 1.",
+          nativeGatewayAliases: [
+            {
+              id: "premium-ide",
+              role: "Default production chat & specialist subagent alias (fast/premium/ultra all collapse to premium-ide in prod)",
+            },
+            { id: "explorer", role: "Built-in lightweight exploration subagent alias (used by stock explore subagent)" },
+          ],
+          auxiliaryGatewayModels: [
+            { id: "openai/gpt-oss-20b", role: "Default auxiliary utility model (gatewayModels.js)" },
+            { id: "granite-8b-code-instruct", role: "Default code completion / auxiliary model (gatewayModels.js)" },
+          ],
+          discoveryMethods: {
+            devToolsNetwork:
+              "Inside IBM Bob IDE: Help -> Toggle Developer Tools -> Network -> filter 'model/info' -> Ctrl+Shift+P -> Developer: Reload Window. Save response JSON and run: bob-tuner models --from-file model-info.json",
+            liveApi: "BOB_BEARER_TOKEN=<token> bob-tuner models --live",
+          },
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  console.log("================================================================================");
+  console.log("IBM BOB v2.1.0 — MODEL ARCHITECTURE & GATEWAY CATALOG");
+  console.log("================================================================================");
+  console.log(`  settings.json:       ${sp}`);
+  console.log(`  session.defaultMode: ${defaultMode}`);
+  console.log(`  session.model:       ${activeModelLabel}`);
+  console.log("");
+  console.log("  [Why the Model Dropdown is Hidden in IBM Bob v2.1.0 UI]");
+  console.log("  - In production builds, MODEL_TIERS collapses fast/premium/ultra -> 'premium-ide'.");
+  console.log("  - getVisibleTiers(false) returns only 1 tier ('Premium'), and ModelPicker renders");
+  console.log("    null whenever visibleTiers.length <= 1 (setDevMode is never called in prod).");
+  console.log("");
+  console.log("  [Verified Built-in Gateway Aliases & Auxiliary Models]");
+  console.log("  - premium-ide              Primary chat & PE-AGENTS-IBM subagent alias (model: premium)");
+  console.log("  - explorer                 Lightweight built-in explore subagent alias");
+  console.log("  - openai/gpt-oss-20b       Auxiliary utility model (gatewayModels.js)");
+  console.log("  - granite-8b-code-instruct Auxiliary code model (gatewayModels.js)");
+  console.log("");
+  console.log("  [How to List All Direct model_name IDs Entitled for Your Account]");
+  console.log("  1. Zero-Token via IBM Bob DevTools (Recommended):");
+  console.log("     - Open IBM Bob -> Help -> Toggle Developer Tools -> Network tab");
+  console.log("     - Filter by 'model/info' and run Ctrl+Shift+P -> 'Developer: Reload Window'");
+  console.log("     - Inspect data[].model_name or save JSON and run:");
+  console.log("       bob-tuner models --from-file model-info.json");
+  console.log("  2. Live Gateway Query (Explicit User Credential Only):");
+  console.log("     - BOB_BEARER_TOKEN=\"<token>\" bob-tuner models --live");
+  console.log("");
+  console.log("  [How to Switch or Revert session.model Safely]");
+  console.log("  - Pin an entitled model: bob-tuner set-model <model_name_from_model_info>");
+  console.log("  - Revert to stock alias: bob-tuner set-model default");
+  console.log("================================================================================");
 }
 
 function statusCommand(opts) {
@@ -616,14 +810,14 @@ function statusCommand(opts) {
   if (fs.existsSync(sp)) {
     const obj = JSON.parse(fs.readFileSync(sp, "utf8"));
     const defaultMode = obj?.session?.defaultMode || "(default: agent)";
-    const model = typeof obj?.session?.model === "string" ? obj.session.model : "";
+    const model = typeof obj?.session?.model === "string" ? obj.session.model.trim() : "";
     const autoApprove = Boolean(obj?.approval?.autoApprovalEnabled);
     const firstExec = Array.isArray(obj?.approval?.allowedExecutors) ? obj.approval.allowedExecutors[0] : null;
     const allowCnt = Array.isArray(firstExec?.approvedCommands) ? firstExec.approvedCommands.length : 0;
     const denyCnt = Array.isArray(firstExec?.deniedCommands) ? firstExec.deniedCommands.length : 0;
     console.log(`  settings.json:     ${sp}`);
     console.log(`    defaultMode:     ${defaultMode}`);
-    console.log(`    session.model:   ${model || '"" (premium-ide)'}`);
+    console.log(`    session.model:   ${model || "(omitted -> stock default: premium-ide)"}`);
     console.log(`    autoApproval:    ${autoApprove ? "ON" : "OFF"} (allow=${allowCnt}, deny=${denyCnt})`);
   } else {
     console.log("  settings.json:     MISSING");
@@ -686,9 +880,24 @@ function parseArgs(argv) {
     noTurbo: false,
     dryRun: false,
     model: undefined,
+    fromFile: undefined,
+    live: false,
+    token: undefined,
+    baseUrl: undefined,
+    instanceId: undefined,
+    teamId: undefined,
+    json: false,
     help: false,
     version: false,
   };
+
+  function requireValue(flag, i) {
+    if (i + 1 >= tokens.length) {
+      console.error(`[ERROR] Missing value for ${flag}`);
+      process.exit(2);
+    }
+    return tokens[i + 1];
+  }
 
   for (let i = 0; i < tokens.length; i++) {
     const a = tokens[i];
@@ -697,19 +906,13 @@ function parseArgs(argv) {
     } else if (a === "-V" || a === "--version") {
       opts.version = true;
     } else if (a === "--repo") {
-      if (i + 1 >= tokens.length) {
-        console.error("[ERROR] Missing value for --repo");
-        process.exit(2);
-      }
-      opts.repo = tokens[++i];
+      opts.repo = requireValue("--repo", i);
+      i++;
     } else if (a.startsWith("--repo=")) {
       opts.repo = a.slice("--repo=".length);
     } else if (a === "--workspace") {
-      if (i + 1 >= tokens.length) {
-        console.error("[ERROR] Missing value for --workspace");
-        process.exit(2);
-      }
-      opts.workspaces.push(tokens[++i]);
+      opts.workspaces.push(requireValue("--workspace", i));
+      i++;
     } else if (a.startsWith("--workspace=")) {
       opts.workspaces.push(a.slice("--workspace=".length));
     } else if (a === "--all-modes") {
@@ -719,13 +922,39 @@ function parseArgs(argv) {
     } else if (a === "--dry-run") {
       opts.dryRun = true;
     } else if (a === "--model") {
-      if (i + 1 >= tokens.length) {
-        console.error("[ERROR] Missing value for --model");
-        process.exit(2);
-      }
-      opts.model = tokens[++i];
+      opts.model = requireValue("--model", i);
+      i++;
     } else if (a.startsWith("--model=")) {
       opts.model = a.slice("--model=".length);
+    } else if (a === "--from-file") {
+      opts.fromFile = requireValue("--from-file", i);
+      i++;
+    } else if (a.startsWith("--from-file=")) {
+      opts.fromFile = a.slice("--from-file=".length);
+    } else if (a === "--live") {
+      opts.live = true;
+    } else if (a === "--token") {
+      opts.token = requireValue("--token", i);
+      i++;
+    } else if (a.startsWith("--token=")) {
+      opts.token = a.slice("--token=".length);
+    } else if (a === "--base-url") {
+      opts.baseUrl = requireValue("--base-url", i);
+      i++;
+    } else if (a.startsWith("--base-url=")) {
+      opts.baseUrl = a.slice("--base-url=".length);
+    } else if (a === "--instance-id") {
+      opts.instanceId = requireValue("--instance-id", i);
+      i++;
+    } else if (a.startsWith("--instance-id=")) {
+      opts.instanceId = a.slice("--instance-id=".length);
+    } else if (a === "--team-id") {
+      opts.teamId = requireValue("--team-id", i);
+      i++;
+    } else if (a.startsWith("--team-id=")) {
+      opts.teamId = a.slice("--team-id=".length);
+    } else if (a === "--json") {
+      opts.json = true;
     } else if (!cmd && !a.startsWith("-")) {
       cmd = a;
     } else if (cmd === "set-model" && opts.model === undefined && !a.startsWith("-")) {
@@ -755,10 +984,11 @@ if (cmd === "sync") syncCommand(opts);
 else if (cmd === "validate") validateCommand();
 else if (cmd === "dlp-audit") dlpAuditCommand();
 else if (cmd === "mcp") mcpCommand();
+else if (cmd === "models") await modelsCommand(opts);
 else if (cmd === "backup") console.log("[OK] SHA-256 backup saved at:", backupSettings());
 else if (cmd === "set-model") {
   if (opts.model === undefined) {
-    console.error("[ERROR] Missing required argument <MODEL>. Usage: bob-tuner set-model <claude-opus-4-6|default>");
+    console.error("[ERROR] Missing required argument <MODEL>. Usage: bob-tuner set-model <model_name|default>");
     process.exit(2);
   }
   const bak = backupSettings();
@@ -767,9 +997,22 @@ else if (cmd === "set-model") {
   const raw = opts.model.trim();
   const norm = !raw || raw.toLowerCase() === "default" || raw.toLowerCase() === "premium-ide" ? "" : raw;
   const prevSession = obj.session && typeof obj.session === "object" && !Array.isArray(obj.session) ? obj.session : {};
-  obj.session = { ...prevSession, model: norm };
+  obj.session = { ...prevSession };
+  if (!norm) {
+    delete obj.session.model;
+  } else {
+    obj.session.model = norm;
+  }
   writeAtomic(sp, JSON.stringify(obj, null, 2) + "\n");
-  console.log(`[OK] session.model updated to ${norm || '"" (default: premium-ide)'} (backup: ${bak})`);
+  if (!norm) {
+    console.log(`[OK] session.model removed -> stock default (premium-ide) (backup: ${bak})`);
+  } else {
+    console.log(`[OK] session.model updated to '${norm}' (backup: ${bak})`);
+    if (!["explorer", "fast", "premium", "ultra"].includes(norm)) {
+      console.log("[WARN] The IBM Bob LiteLLM gateway only accepts model_name IDs entitled in GET /inference/v1/model/info for your account.");
+      console.log(`       If chat returns 'ProviderError: model "${norm}" not found or not accessible', revert immediately with: bob-tuner set-model default`);
+    }
+  }
 } else if (cmd === "status") {
   statusCommand(opts);
 } else {

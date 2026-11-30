@@ -32,7 +32,7 @@ Usage: ./scripts/install.sh [OPTIONS]
 
 Options:
   --workspace <PATH>   Compile .bob/agents/*.md into the given project workspace (repeatable)
-  --model <ID>         Set session.model override during sync (e.g. claude-opus-4-6 or default)
+  --model <ID>         Set session.model override during sync (e.g. <model_name> or default)
   --all-modes          Expose all 23 modes in custom_modes.yaml instead of the 7 curated modes
   --no-turbo           Skip writing Turbo Mode auto-approval rules into settings.json
   --skip-rust          Skip Cargo compilation and install the zero-dependency Node.js CLI wrapper
@@ -250,7 +250,7 @@ if [[ -n "${INSTALLED_CLI}" ]]; then
     echo "     Ready to use from any folder:"
   fi
   echo "     bob-tuner status"
-  echo "     bob-tuner set-model claude-opus-4-6"
+  echo "     bob-tuner models"
   NEXT_STEP=$((NEXT_STEP + 1))
 fi
 echo "  ${NEXT_STEP}. For any additional project folder, run:"
